@@ -1,112 +1,120 @@
-#include <iostream>
-#include <cstdlib>
-#include <ctime>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
-#define N 32768// 矩阵的大小
-#define K 32768// 矩阵A和B的列数
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
 
-// 错误检查宏
-#define CHECK_CUDA_CALL(call) \
-    { \
-        cudaError_t err = call; \
-        if (err != cudaSuccess) { \
-            std::cerr << "CUDA error: " << cudaGetErrorString(err) << std::endl; \
-            exit(EXIT_FAILURE); \
-        } \
-    }
+#include "bench_utils.h"
 
-#define CHECK_CUBLAS_CALL(call) \
-    { \
-        cublasStatus_t status = call; \
-        if (status != CUBLAS_STATUS_SUCCESS) { \
-            std::cerr << "CUBLAS error: " << status << std::endl; \
-            exit(EXIT_FAILURE); \
-        } \
-    }
+namespace {
 
-void random_init(double* data, int size) {
-    for (int i = 0; i < size; i++) {
-        data[i] = static_cast<double>(rand()) / RAND_MAX;
-    }
+void print_usage(const char *prog) {
+    std::cerr << "Usage: " << prog << " [n k [uplo=L|U [trans=N|T]]] [options]\n"
+              << bench::common_options_help(/*allow_beta=*/true)
+              << "    (default --beta for syr2k is 1.0)\n";
 }
+
+}  // namespace
 
 int main(int argc, char *argv[]) {
-    // 1. 初始化CUDA和cuBLAS
-    cublasHandle_t handle;
-    CHECK_CUBLAS_CALL(cublasCreate(&handle));
-
-    double *A, *B, *C;
-    double *d_A, *d_B, *d_C;
-    double alpha = 1.0, beta = 1.0;
-
-    // 2. 在主机上分配内存
-    A = (double*)malloc(N * K * sizeof(double));
-    B = (double*)malloc(N * K * sizeof(double));
-    C = (double*)malloc(N * N * sizeof(double));  // 对称矩阵C
-
-    // 3. 初始化矩阵A, B, C
-    random_init(A, N * K);
-    random_init(B, N * K);
-    random_init(C, N * N);  // 生成随机C矩阵
-    for (int i = 0; i < N; i++) {
-        for (int j = i + 1; j < N; j++) {
-            C[i * N + j] = C[j * N + i];  // 保证C是对称的
-        }
+    bench::Config cfg;
+    std::vector<std::string> pos;
+    if (!bench::parse_common_options(argc, argv, cfg, pos, /*allow_beta=*/true)) {
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (cfg.help) {
+        print_usage(argv[0]);
+        return EXIT_SUCCESS;
     }
 
-    // 4. 在GPU上分配内存
-    CHECK_CUDA_CALL(cudaMalloc((void**)&d_A, N * K * sizeof(double)));
-    CHECK_CUDA_CALL(cudaMalloc((void**)&d_B, N * K * sizeof(double)));
-    CHECK_CUDA_CALL(cudaMalloc((void**)&d_C, N * N * sizeof(double)));
+    int n = 16384, k = 16384;
+    cublasFillMode_t uplo = CUBLAS_FILL_MODE_LOWER;
+    cublasOperation_t trans = CUBLAS_OP_N;
 
-    // 5. 将数据从主机复制到设备
-    CHECK_CUDA_CALL(cudaMemcpy(d_A, A, N * K * sizeof(double), cudaMemcpyHostToDevice));
-    CHECK_CUDA_CALL(cudaMemcpy(d_B, B, N * K * sizeof(double), cudaMemcpyHostToDevice));
-    CHECK_CUDA_CALL(cudaMemcpy(d_C, C, N * N * sizeof(double), cudaMemcpyHostToDevice));
+    if ((!pos.empty() && (pos.size() < 2 || pos.size() > 4)) ||
+        (pos.size() >= 2 &&
+         (!bench::parse_positive_int(pos[0], n) || !bench::parse_positive_int(pos[1], k))) ||
+        (pos.size() >= 3 && !bench::parse_uplo(pos[2], uplo)) ||
+        (pos.size() >= 4 && !bench::parse_trans(pos[3], trans))) {
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
+    }
 
-    // 6. 运行cublasDsyr2k函数
-    float time_ms;
-    cudaEvent_t start, stop;
-    cudaEventCreate(&start);
-    cudaEventCreate(&stop);
+    // Column-major: C = alpha * (A * B^T + B * A^T) + beta * C (N), or
+    //               C = alpha * (A^T * B + B^T * A) + beta * C (T).
+    const int lda = trans == CUBLAS_OP_N ? n : k;
+    const int ldb = lda;
+    const int ldc = n;
 
-    cudaDeviceSynchronize();
-    cudaEventRecord(start);
-    CHECK_CUBLAS_CALL(cublasDsyr2k(handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-                                   N, K, &alpha, d_A, N, d_B, N, &beta, d_C, N));
-                                   cudaDeviceSynchronize();
-    cudaEventRecord(stop);
+    size_t ab_elems = 0, c_elems = 0;
+    if (!bench::safe_matrix_elements<double>(n, k, ab_elems) ||
+        !bench::safe_matrix_elements<double>(n, n, c_elems)) {
+        std::cerr << "Matrix allocation size is too large" << std::endl;
+        return EXIT_FAILURE;
+    }
 
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&time_ms, start, stop);
+    const double alpha = 1.0;
+    const double beta = cfg.beta_explicit ? cfg.beta : 1.0;
 
-    // 7. 输出性能结果
-    std::cout << "[cublas dsyr2k] " << "n: " << N << ", k: " << K << ", "
-              << "latency: " << time_ms << " ms, "
-              << "Effective TFLOPS: " << (long)N * N * K * 2 / time_ms / 1e9 << " TFLOPS, "
-              << std::endl;
+    bench::Context ctx(cfg.math_mode);
 
-    // 8. 清理
-    CHECK_CUDA_CALL(cudaMemcpy(C, d_C, N * N * sizeof(double), cudaMemcpyDeviceToHost));
+    double *d_A = nullptr, *d_B = nullptr, *d_C = nullptr, *d_C_init = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_A), sizeof(double) * ab_elems));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_B), sizeof(double) * ab_elems));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_C), sizeof(double) * c_elems));
 
-    // 可选：验证计算结果是否正确
-    // ...
+    bench::fill_uniform(d_A, ab_elems, ctx.stream, 3000ULL);
+    bench::fill_uniform(d_B, ab_elems, ctx.stream, 3001ULL);
+    if (beta != 0.0) {
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_C_init), sizeof(double) * c_elems));
+        bench::fill_uniform(d_C_init, c_elems, ctx.stream, 3002ULL);
+    } else {
+        CUDA_CHECK(cudaMemsetAsync(d_C, 0, sizeof(double) * c_elems, ctx.stream));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    }
 
-    // 9. 释放资源
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    cudaFree(d_A);
-    cudaFree(d_B);
-    cudaFree(d_C);
-    free(A);
-    free(B);
-    free(C);
+    bench::L2Flusher flusher(cfg.l2_flush);
 
-    // 10. 销毁cuBLAS句柄
-    cublasDestroy(handle);
+    auto pre_iter = [&]() {
+        if (d_C_init != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(d_C, d_C_init, sizeof(double) * c_elems,
+                                       cudaMemcpyDeviceToDevice, ctx.stream));
+        }
+    };
+    auto op = [&]() {
+        CUBLAS_CHECK(cublasDsyr2k(ctx.handle, uplo, trans, n, k, &alpha, d_A, lda, d_B, ldb,
+                                  &beta, d_C, ldc));
+    };
 
-    return 0;
+    const bench::Stats stats = bench::run_benchmark(ctx.stream, cfg, flusher, op, pre_iter);
+    if (!bench::check_finite_sample(d_C, c_elems, ctx.stream)) {
+        std::cerr << "Warning: non-finite values detected in output C!" << std::endl;
+    }
+
+    // SYR2K updates one triangle of n x n: 2 * k * n * (n + 1) ~ 2 * n^2 * k FLOPs.
+    const double flops = 2.0 * static_cast<double>(n) * n * k;
+    const double tflops = flops / stats.median_ms / 1e9;
+
+    std::cout << "[cublas dsyr2k] n: " << n << ", k: " << k
+              << ", uplo: " << bench::uplo_str(uplo)
+              << ", trans: " << bench::trans_str(trans)
+              << ", beta: " << beta
+              << ", math: " << bench::math_mode_str(cfg.math_mode)
+              << ", l2_flush: " << (flusher.active() ? "on" : "off")
+              << ", " << bench::format_latency_stats(stats)
+              << ", Effective TFLOPS: " << std::fixed << std::setprecision(2) << tflops
+              << " TFLOPS" << std::endl;
+
+    CUDA_CHECK(cudaFree(d_A));
+    CUDA_CHECK(cudaFree(d_B));
+    CUDA_CHECK(cudaFree(d_C));
+    if (d_C_init != nullptr) {
+        CUDA_CHECK(cudaFree(d_C_init));
+    }
+
+    return EXIT_SUCCESS;
 }
-

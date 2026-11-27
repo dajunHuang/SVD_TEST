@@ -1,16 +1,21 @@
-CU_FILES = $(shell find ./ -name '*.cu')
-H_FILES = $(shell find ./ -name '*.h')
+CU_FILES = $(sort $(wildcard *.cu))
+H_FILES = $(sort $(wildcard *.h))
 
 OBJ_FILES = $(CU_FILES:%.cu=%)
 
-all:  $(OBJ_FILES)
+NVCC ?= nvcc
+NVCC_FLAGS = -O3 -lineinfo \
+             -gencode arch=compute_80,code=sm_80 \
+             -gencode arch=compute_89,code=sm_89 \
+             -gencode arch=compute_90,code=sm_90
+LDFLAGS = -lcublas -lcurand
 
-%: %.cu
-	nvcc -gencode arch=compute_80,code=sm_80 \
-	     -gencode arch=compute_89,code=sm_89 \
-	     -gencode arch=compute_90,code=sm_90 \
-	     -g -lcublas -lcurand -I . $< -o $@
+.PHONY: all clean
 
+all: $(OBJ_FILES)
+
+%: %.cu $(H_FILES)
+	$(NVCC) $(NVCC_FLAGS) -I . $< -o $@ $(LDFLAGS)
 
 clean:
-	-rm $(OBJ_FILES)
+	-rm -f $(OBJ_FILES)

@@ -83,6 +83,16 @@
         }                                                                                          \
     } while (0)
 
+// cuRAND API error checking
+#define CURAND_CHECK(err)                                                                          \
+    do {                                                                                           \
+        curandStatus_t err_ = (err);                                                               \
+        if (err_ != CURAND_STATUS_SUCCESS) {                                                       \
+            printf("curand error %d at %s:%d\n", err_, __FILE__, __LINE__);                        \
+            throw std::runtime_error("curand error");                                              \
+        }                                                                                          \
+    } while (0)
+
 // cublas API error checking
 #define CUSPARSE_CHECK(err)                                                                        \
     do {                                                                                           \
@@ -236,7 +246,7 @@ void generate_random_matrix(cusolver_int_t m, cusolver_int_t n, T **A, int *lda)
 
     *lda = n;
 
-    size_t matrix_mem_size = static_cast<size_t>(*lda * m * sizeof(T));
+    size_t matrix_mem_size = static_cast<size_t>(*lda) * static_cast<size_t>(m) * sizeof(T);
     // suppress gcc 7 size warning
     if (matrix_mem_size <= PTRDIFF_MAX)
         *A = (T *)malloc(matrix_mem_size);
@@ -321,46 +331,89 @@ cusolverIRSRefinement_t get_cusolver_refinement_solver(std::string solver_string
     return CUSOLVER_IRS_REFINE_NOT_SET;
 }
 
-void generateUniformMatrixDouble(double *dA, int m, int n) {
+inline void generateUniformMatrixDouble(double *dA, size_t m, size_t n,
+                                        cudaStream_t stream = nullptr,
+                                        unsigned long long seed = 3000ULL) {
     curandGenerator_t gen;
-    curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
-    int seed = 3000;
-    curandSetPseudoRandomGeneratorSeed(gen, seed);
-    curandGenerateUniformDouble(gen, dA, long(m * n));
+    CURAND_CHECK(curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT));
+    CURAND_CHECK(curandSetPseudoRandomGeneratorSeed(gen, seed));
+    if (stream != nullptr) {
+        CURAND_CHECK(curandSetStream(gen, stream));
+    }
+    CURAND_CHECK(curandGenerateUniformDouble(gen, dA, m * n));
+    if (stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    CURAND_CHECK(curandDestroyGenerator(gen));
 }
-void generateNormalMatrixDouble(double *dA,long int m,long int n)
-{
+
+inline void generateNormalMatrixDouble(double *dA, size_t m, size_t n,
+                                       cudaStream_t stream = nullptr,
+                                       unsigned long long seed = 3000ULL) {
     curandGenerator_t gen;
-    curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
-    int seed = rand()%3000;
-	curandSetPseudoRandomGeneratorSeed(gen, seed);
-    curandGenerateNormalDouble(gen, dA, m*n, 0, 1);
+    CURAND_CHECK(curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT));
+    CURAND_CHECK(curandSetPseudoRandomGeneratorSeed(gen, seed));
+    if (stream != nullptr) {
+        CURAND_CHECK(curandSetStream(gen, stream));
+    }
+    CURAND_CHECK(curandGenerateNormalDouble(gen, dA, m * n, 0.0, 1.0));
+    if (stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    CURAND_CHECK(curandDestroyGenerator(gen));
 }
-void generateUniformMatrix(float *dA, int m, int n) {
+
+inline void generateUniformMatrix(float *dA, size_t m, size_t n,
+                                  cudaStream_t stream = nullptr,
+                                  unsigned long long seed = 3000ULL) {
     curandGenerator_t gen;
-    curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
-    int seed = 3000;
-    curandSetPseudoRandomGeneratorSeed(gen, seed);
-    curandGenerateUniform(gen, dA, long(m * n));
+    CURAND_CHECK(curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT));
+    CURAND_CHECK(curandSetPseudoRandomGeneratorSeed(gen, seed));
+    if (stream != nullptr) {
+        CURAND_CHECK(curandSetStream(gen, stream));
+    }
+    CURAND_CHECK(curandGenerateUniform(gen, dA, m * n));
+    if (stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    CURAND_CHECK(curandDestroyGenerator(gen));
 }
-void generateNormalMatrix(float *dA,long int m,long int n)
-{
+
+inline void generateNormalMatrix(float *dA, size_t m, size_t n,
+                                 cudaStream_t stream = nullptr,
+                                 unsigned long long seed = 3000ULL) {
     curandGenerator_t gen;
-    curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
-    int seed = rand()%3000;
-	curandSetPseudoRandomGeneratorSeed(gen, seed);
-    curandGenerateNormal(gen, dA, m*n, 0, 1);
+    CURAND_CHECK(curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT));
+    CURAND_CHECK(curandSetPseudoRandomGeneratorSeed(gen, seed));
+    if (stream != nullptr) {
+        CURAND_CHECK(curandSetStream(gen, stream));
+    }
+    CURAND_CHECK(curandGenerateNormal(gen, dA, m * n, 0.0f, 1.0f));
+    if (stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else {
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    CURAND_CHECK(curandDestroyGenerator(gen));
 }
 
 template <typename T>
 void print_device_matrix(T *A, int lda, int m, int n) {
-    T *v;
-    CUDA_CHECK(cudaMallocHost(&v, n * lda * sizeof(T)));
-    CUDA_CHECK(cudaMemcpy(v, A, lda * n * sizeof(T), cudaMemcpyDeviceToHost));
-    for(int i = 0; i < m; ++i) {
-        for(int j = 0; j < n; ++j) {
-            printf("%4.2f ", v[i + j * lda]);
+    T *v = nullptr;
+    const size_t bytes = static_cast<size_t>(n) * static_cast<size_t>(lda) * sizeof(T);
+    CUDA_CHECK(cudaMallocHost(&v, bytes));
+    CUDA_CHECK(cudaMemcpy(v, A, bytes, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < n; ++j) {
+            printf("%4.2f ", v[static_cast<size_t>(i) + static_cast<size_t>(j) * lda]);
         }
         printf("\n");
     }
+    CUDA_CHECK(cudaFreeHost(v));
 }

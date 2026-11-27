@@ -1,175 +1,175 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
-#include <cassert>
-#include <cstdio>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
+#include <limits>
+#include <string>
 #include <vector>
-#include <thrust/device_ptr.h>
-#include <thrust/equal.h>
 
-#include "utils.h"
+#include "bench_utils.h"
 
-#define NUM_WARPUP 5
-#define NUM_REPEAT 10
+namespace {
+
+void print_usage(const char *prog) {
+    std::cerr << "Usage: " << prog
+              << " [m n k nm nn [transA=N|T [transB=N|T]]] [options]\n"
+              << bench::common_options_help(/*allow_beta=*/true);
+}
+
+}  // namespace
 
 int main(int argc, char *argv[]) {
-    cublasHandle_t cublasH = NULL;
-    cudaStream_t stream = NULL;
+    bench::Config cfg;
+    std::vector<std::string> pos;
+    if (!bench::parse_common_options(argc, argv, cfg, pos, /*allow_beta=*/true)) {
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (cfg.help) {
+        print_usage(argv[0]);
+        return EXIT_SUCCESS;
+    }
 
     int m = 32768, n = 32768, k = 32768;
     int nm = 1024, nn = 1024;
+    cublasOperation_t transA = CUBLAS_OP_N;
+    cublasOperation_t transB = CUBLAS_OP_N;
 
-    if (argc >= 6) {
-        m = atoi(argv[1]);
-        n = atoi(argv[2]);
-        k = atoi(argv[3]);
-        nm = atoi(argv[4]);
-        nn = atoi(argv[5]);
+    if ((!pos.empty() && (pos.size() < 5 || pos.size() > 7)) ||
+        (pos.size() >= 5 &&
+         (!bench::parse_positive_int(pos[0], m) || !bench::parse_positive_int(pos[1], n) ||
+          !bench::parse_positive_int(pos[2], k) || !bench::parse_positive_int(pos[3], nm) ||
+          !bench::parse_positive_int(pos[4], nn))) ||
+        (pos.size() >= 6 && !bench::parse_trans(pos[5], transA)) ||
+        (pos.size() >= 7 && !bench::parse_trans(pos[6], transB))) {
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
     }
 
-    assert(m % nm == 0 && n % nn == 0);
+    if (m % nm != 0 || n % nn != 0) {
+        std::cerr << "Error: m must be divisible by nm and n must be divisible by nn "
+                  << "(got m=" << m << ", nm=" << nm << ", n=" << n << ", nn=" << nn << ")"
+                  << std::endl;
+        return EXIT_FAILURE;
+    }
 
-    float *d_A = nullptr;
-    float *d_B = nullptr;
-    // float *d_C1 = nullptr;
-    float *d_C2 = nullptr;
+    const int lda = transA == CUBLAS_OP_N ? m : k;
+    const int ldb = transB == CUBLAS_OP_N ? k : n;
+    const int ldc = m;
 
-    float one = 1, zero = 0;
+    size_t a_elems = 0, b_elems = 0, c_elems = 0;
+    if (!bench::safe_matrix_elements<float>(m, k, a_elems) ||
+        !bench::safe_matrix_elements<float>(k, n, b_elems) ||
+        !bench::safe_matrix_elements<float>(m, n, c_elems)) {
+        std::cerr << "Matrix allocation size is too large" << std::endl;
+        return EXIT_FAILURE;
+    }
 
-    CUBLAS_CHECK(cublasCreate(&cublasH));
-    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    CUBLAS_CHECK(cublasSetStream(cublasH, stream));
+    const int loop_m = m / nm;
+    const int loop_n = n / nn;
+    const long long batch_count_ll = static_cast<long long>(loop_m) * loop_n;
+    if (batch_count_ll > std::numeric_limits<int>::max()) {
+        std::cerr << "Batch count exceeds INT_MAX" << std::endl;
+        return EXIT_FAILURE;
+    }
+    const int batch_count = static_cast<int>(batch_count_ll);
 
-    int lda = m, ldb = k, ldc = m;
+    const float alpha = 1.0f;
+    const float beta = static_cast<float>(cfg.beta);
 
-    /* step 2: copy A to device */
-    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_A), sizeof(float) * lda * k));
-    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_B), sizeof(float) * ldb * n));
-    // CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_C1), sizeof(float) * ldc * n));
-    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_C2), sizeof(float) * ldc * n));
+    bench::Context ctx(cfg.math_mode);
 
-    generateUniformMatrix(d_A, lda, k);
-    generateUniformMatrix(d_B, ldb, n);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    float *d_A = nullptr, *d_B = nullptr, *d_C = nullptr, *d_C_init = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_A), sizeof(float) * a_elems));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_B), sizeof(float) * b_elems));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_C), sizeof(float) * c_elems));
 
-    cudaEvent_t start, stop;
-    float time = 0, temp_time = 0;
+    bench::fill_uniform(d_A, a_elems, ctx.stream, 3000ULL);
+    bench::fill_uniform(d_B, b_elems, ctx.stream, 3001ULL);
+    if (beta != 0.0f) {
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_C_init), sizeof(float) * c_elems));
+        bench::fill_uniform(d_C_init, c_elems, ctx.stream, 3002ULL);
+    }
 
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
+    std::vector<const float *> h_Aarray(static_cast<size_t>(batch_count));
+    std::vector<const float *> h_Barray(static_cast<size_t>(batch_count));
+    std::vector<float *> h_Carray(static_cast<size_t>(batch_count));
 
-    // for (int i{0}; i < NUM_WARPUP; ++i) {
-    //     CUBLAS_CHECK(cublasSgemm(cublasH, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &one, d_A, lda, d_B,
-    //                              ldb, &zero, d_C1,
-    //                              ldc));  // CUBLAS_GEMM_ALGO0_TENSOR_OP
-    // }
-    // CUDA_CHECK(cudaStreamSynchronize(stream));
-    // for (int i{0}; i < NUM_REPEAT; ++i) {
-    //     CUDA_CHECK(cudaStreamSynchronize(stream));
-    //     CUDA_CHECK(cudaEventRecord(start, stream));
-
-    //     CUBLAS_CHECK(cublasSgemm(cublasH, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &one, d_A, lda, d_B,
-    //                              ldb, &zero, d_C1,
-    //                              ldc));  // CUBLAS_GEMM_ALGO0_TENSOR_OP
-
-    //     CUDA_CHECK(cudaStreamSynchronize(stream));
-    //     CUDA_CHECK(cudaEventRecord(stop, stream));
-    //     CUDA_CHECK(cudaEventSynchronize(stop));
-    //     CUDA_CHECK_LAST_ERROR();
-    //     CUDA_CHECK(cudaEventElapsedTime(&temp_time, start, stop));
-    //     time += temp_time;
-    // }
-    // time /= NUM_REPEAT;
-
-    // CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    // std::cout << "[cublas sgemm] " << "m: " << m << ", n: " << n << ", k: " << k << ", "
-    //           << "latency: " << time << " ms, "
-    //           << "Effective TFLOPS: " << 2.0 * m * n * k / time / 1e9 << " TFLOPS, " << std::endl;
-
-    int loop_m = (m + nm - 1) / nm;
-    int loop_n = (n + nn - 1) / nn;
-    int loop_num = loop_m * loop_n;
-
-    std::vector<float *> h_Aarray(loop_num);
-    std::vector<float *> h_Barray(loop_num);
-    std::vector<float *> h_Carray(loop_num);
     for (int i = 0; i < loop_m; ++i) {
+        const size_t a_offset = transA == CUBLAS_OP_N
+                                    ? static_cast<size_t>(i) * nm
+                                    : static_cast<size_t>(i) * nm * static_cast<size_t>(lda);
         for (int j = 0; j < loop_n; ++j) {
-            h_Aarray[i * loop_n + j] = d_A + i * nm;
-            h_Barray[i * loop_n + j] = d_B + j * nn * ldc;
-            h_Carray[i * loop_n + j] = d_C2 + i * nm + j * nn * ldc;
+            const size_t b_offset = transB == CUBLAS_OP_N
+                                        ? static_cast<size_t>(j) * nn * static_cast<size_t>(ldb)
+                                        : static_cast<size_t>(j) * nn;
+            const size_t c_offset =
+                static_cast<size_t>(i) * nm + static_cast<size_t>(j) * nn * static_cast<size_t>(ldc);
+            const size_t idx = static_cast<size_t>(i) * loop_n + j;
+            h_Aarray[idx] = d_A + a_offset;
+            h_Barray[idx] = d_B + b_offset;
+            h_Carray[idx] = d_C + c_offset;
         }
     }
 
-    float **d_Aarray, **d_Barray, **d_Carray;
-    CUDA_CHECK(cudaMalloc(&d_Aarray, sizeof(float *) * loop_num));
-    CUDA_CHECK(cudaMalloc(&d_Barray, sizeof(float *) * loop_num));
-    CUDA_CHECK(cudaMalloc(&d_Carray, sizeof(float *) * loop_num));
+    const float **d_Aarray = nullptr;
+    const float **d_Barray = nullptr;
+    float **d_Carray = nullptr;
+    const size_t ptr_bytes = sizeof(float *) * static_cast<size_t>(batch_count);
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_Aarray), ptr_bytes));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_Barray), ptr_bytes));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_Carray), ptr_bytes));
     CUDA_CHECK(
-        cudaMemcpy(d_Aarray, h_Aarray.data(), sizeof(float *) * loop_num, cudaMemcpyHostToDevice));
+        cudaMemcpyAsync(d_Aarray, h_Aarray.data(), ptr_bytes, cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(
-        cudaMemcpy(d_Barray, h_Barray.data(), sizeof(float *) * loop_num, cudaMemcpyHostToDevice));
+        cudaMemcpyAsync(d_Barray, h_Barray.data(), ptr_bytes, cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(
-        cudaMemcpy(d_Carray, h_Carray.data(), sizeof(float *) * loop_num, cudaMemcpyHostToDevice));
+        cudaMemcpyAsync(d_Carray, h_Carray.data(), ptr_bytes, cudaMemcpyHostToDevice, ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
 
-    time = 0, temp_time = 0;
-    for (int i{0}; i < NUM_WARPUP; ++i) {
-        CUBLAS_CHECK(cublasSgemmBatched(cublasH, CUBLAS_OP_N, CUBLAS_OP_N, nm, nn, k, &one,
-                                        d_Aarray, lda, d_Barray, ldb, &zero, d_Carray, ldc,
-                                        loop_num));  // CUBLAS_GEMM_ALGO0_TENSOR_OP
+    bench::L2Flusher flusher(cfg.l2_flush);
+
+    auto pre_iter = [&]() {
+        if (d_C_init != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(d_C, d_C_init, sizeof(float) * c_elems,
+                                       cudaMemcpyDeviceToDevice, ctx.stream));
+        }
+    };
+    auto op = [&]() {
+        CUBLAS_CHECK(cublasSgemmBatched(ctx.handle, transA, transB, nm, nn, k, &alpha, d_Aarray,
+                                        lda, d_Barray, ldb, &beta, d_Carray, ldc, batch_count));
+    };
+
+    const bench::Stats stats = bench::run_benchmark(ctx.stream, cfg, flusher, op, pre_iter);
+    if (!bench::check_finite_sample(d_C, c_elems, ctx.stream)) {
+        std::cerr << "Warning: non-finite values detected in output C!" << std::endl;
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    for (int i{0}; i < NUM_REPEAT; ++i) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaEventRecord(start, stream));
 
-        CUBLAS_CHECK(cublasSgemmBatched(cublasH, CUBLAS_OP_N, CUBLAS_OP_N, nm, nn, k, &one,
-                                        d_Aarray, lda, d_Barray, ldb, &zero, d_Carray, ldc,
-                                        loop_num));  // CUBLAS_GEMM_ALGO0_TENSOR_OP
+    const double flops = 2.0 * static_cast<double>(m) * n * k;
+    const double tflops = flops / stats.median_ms / 1e9;
 
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaEventRecord(stop, stream));
-        CUDA_CHECK(cudaEventSynchronize(stop));
-        CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaEventElapsedTime(&temp_time, start, stop));
-        time += temp_time;
-    }
-    time /= NUM_REPEAT;
+    std::cout << "[cublas batched sgemm] m: " << m << ", n: " << n << ", k: " << k
+              << ", nm: " << nm << ", nn: " << nn << ", batches: " << batch_count
+              << ", transA: " << bench::trans_str(transA)
+              << ", transB: " << bench::trans_str(transB)
+              << ", beta: " << beta
+              << ", math: " << bench::math_mode_str(cfg.math_mode)
+              << ", l2_flush: " << (flusher.active() ? "on" : "off")
+              << ", " << bench::format_latency_stats(stats)
+              << ", Effective TFLOPS: " << std::fixed << std::setprecision(2) << tflops
+              << " TFLOPS" << std::endl;
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    std::cout << "[cublas batched sgemm] " << "m: " << m << ", n: " << n << ", k: " << k << ", "
-              << "nm: " << nm << ", nn: " << nn << ", "
-              << "latency: " << time << " ms, "
-              << "Effective TFLOPS: " << 2.0 * m * n * k / time / 1e9 << " TFLOPS, " << std::endl;
-
-    // thrust::device_ptr<float> thrust_d_C1(d_C1);
-    // thrust::device_ptr<float> thrust_d_C2(d_C2);
-    // bool are_equal = thrust::equal(thrust_d_C1, thrust_d_C1 + loop_num, thrust_d_C2);
-    // if (are_equal) {
-    //     std::cout << "C1 C2 equal" << std::endl;
-    // } else {
-    //     std::cout << "C1 C2 not equal" << std::endl;
-    // }
-
-    /* free resources */
     CUDA_CHECK(cudaFree(d_A));
     CUDA_CHECK(cudaFree(d_B));
-    // CUDA_CHECK(cudaFree(d_C1));
-    CUDA_CHECK(cudaFree(d_C2));
+    CUDA_CHECK(cudaFree(d_C));
+    if (d_C_init != nullptr) {
+        CUDA_CHECK(cudaFree(d_C_init));
+    }
     CUDA_CHECK(cudaFree(d_Aarray));
     CUDA_CHECK(cudaFree(d_Barray));
     CUDA_CHECK(cudaFree(d_Carray));
-
-    CUBLAS_CHECK(cublasDestroy(cublasH));
-
-    CUDA_CHECK(cudaStreamDestroy(stream));
-
-    CUDA_CHECK(cudaDeviceReset());
 
     return EXIT_SUCCESS;
 }

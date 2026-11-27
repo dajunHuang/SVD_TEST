@@ -1,133 +1,142 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
-#include <cstdio>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
+#include <string>
 #include <vector>
 
-#include "utils.h"
+#include "bench_utils.h"
 
-#define NUM_WARMUP 5
-#define NUM_REPEAT 1
+namespace {
+
+void print_usage(const char *prog) {
+    std::cerr << "Usage: " << prog << " [n k nb] [options]\n"
+              << bench::common_options_help(/*allow_beta=*/true);
+}
+
+}  // namespace
 
 int main(int argc, char *argv[]) {
-    cublasHandle_t cublasH = NULL;
-    cudaStream_t stream = NULL;
-
-    int n = 32768, k = 32768, nb = 512;
-
-    if (argc >= 3) {
-        n = atoi(argv[1]);
-        k = atoi(argv[2]);
-        nb = atoi(argv[3]);
+    bench::Config cfg;
+    std::vector<std::string> pos;
+    if (!bench::parse_common_options(argc, argv, cfg, pos, /*allow_beta=*/true)) {
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (cfg.help) {
+        print_usage(argv[0]);
+        return EXIT_SUCCESS;
     }
 
-    double *d_A = nullptr;
-    double *d_C = nullptr;
+    int n = 16384, k = 16384, nb = 512;
+    if ((!pos.empty() && pos.size() != 3) ||
+        (pos.size() == 3 &&
+         (!bench::parse_positive_int(pos[0], n) || !bench::parse_positive_int(pos[1], k) ||
+          !bench::parse_positive_int(pos[2], nb)))) {
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
+    }
 
-    double one = 1, zero = 0;
+    if (nb > n) {
+        std::cerr << "Error: nb (" << nb << ") must be <= n (" << n << ")" << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (n % nb != 0) {
+        std::cerr << "Note: n (" << n << ") is not divisible by nb (" << nb
+                  << "); benchmarking " << (n / nb) << " full diagonal blocks." << std::endl;
+    }
 
-    CUBLAS_CHECK(cublasCreate(&cublasH));
-    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    CUBLAS_CHECK(cublasSetStream(cublasH, stream));
+    const int lda = n, ldc = n;
+    const int batch_count = n / nb;
 
-    int lda = n, ldc = n;
+    size_t a_elems = 0, c_elems = 0;
+    if (!bench::safe_matrix_elements<double>(lda, k, a_elems) ||
+        !bench::safe_matrix_elements<double>(ldc, n, c_elems)) {
+        std::cerr << "Matrix allocation size is too large" << std::endl;
+        return EXIT_FAILURE;
+    }
 
-    /* step 2: copy A to device */
-    CUDA_CHECK(
-        cudaMalloc(reinterpret_cast<void **>(&d_A), sizeof(double) * lda * k));
-    CUDA_CHECK(
-        cudaMalloc(reinterpret_cast<void **>(&d_C), sizeof(double) * ldc * n));
+    const double alpha = 1.0;
+    const double beta = cfg.beta;
+    const long long strideA = static_cast<long long>(nb);
+    const long long strideC =
+        static_cast<long long>(nb) + static_cast<long long>(nb) * static_cast<long long>(ldc);
 
-    generateUniformMatrixDouble(d_A, lda, k);
+    bench::Context ctx(cfg.math_mode);
 
-    cudaEvent_t start, stop;
-    float time0 = 0, time1 = 0, temp_time = 0;
+    double *d_A = nullptr, *d_C = nullptr, *d_C_init = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_A), sizeof(double) * a_elems));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_C), sizeof(double) * c_elems));
 
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    bench::fill_uniform(d_A, a_elems, ctx.stream, 3000ULL);
+    if (beta != 0.0) {
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_C_init), sizeof(double) * c_elems));
+        bench::fill_uniform(d_C_init, c_elems, ctx.stream, 3001ULL);
+    } else {
+        CUDA_CHECK(cudaMemsetAsync(d_C, 0, sizeof(double) * c_elems, ctx.stream));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    }
 
-    for (int i{0}; i < NUM_WARMUP; ++i) {
-        for (int j{0}; j < n / nb; ++j) {
-            cublasDgemm(cublasH, CUBLAS_OP_N, CUBLAS_OP_T, nb, nb, k, &one,
-                         d_A + j * nb, lda, d_A + j * nb,
-                         lda, &zero, d_C + j * nb + j * nb * ldc,
-                         ldc);
+    bench::L2Flusher flusher(cfg.l2_flush);
+
+    auto pre_iter = [&]() {
+        if (d_C_init != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(d_C, d_C_init, sizeof(double) * c_elems,
+                                       cudaMemcpyDeviceToDevice, ctx.stream));
         }
-    }
+    };
 
-    for (int i{0}; i < NUM_REPEAT; ++i) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaEventRecord(start, stream));
-
-        for (int j{0}; j < n / nb; ++j) {
-            cublasDgemm(cublasH, CUBLAS_OP_N, CUBLAS_OP_T, nb, nb, k, &one,
-                         d_A + j * nb, lda, d_A + j * nb,
-                         lda, &zero, d_C + j * nb + j * nb * ldc,
-                         ldc);
+    auto loop_op = [&]() {
+        for (int j = 0; j < batch_count; ++j) {
+            const size_t a_off = static_cast<size_t>(j) * nb;
+            const size_t c_off =
+                static_cast<size_t>(j) * nb + static_cast<size_t>(j) * nb * static_cast<size_t>(ldc);
+            CUBLAS_CHECK(cublasDgemm(ctx.handle, CUBLAS_OP_N, CUBLAS_OP_T, nb, nb, k, &alpha,
+                                     d_A + a_off, lda, d_A + a_off, lda, &beta, d_C + c_off, ldc));
         }
+    };
 
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaEventRecord(stop, stream));
-        CUDA_CHECK(cudaEventSynchronize(stop));
-        CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaEventElapsedTime(&temp_time, start, stop));
-        time0 += temp_time;
-    }
-    time0 /= NUM_REPEAT;
+    auto strided_op = [&]() {
+        CUBLAS_CHECK(cublasDgemmStridedBatched(ctx.handle, CUBLAS_OP_N, CUBLAS_OP_T, nb, nb, k,
+                                               &alpha, d_A, lda, strideA, d_A, lda, strideA, &beta,
+                                               d_C, ldc, strideC, batch_count));
+    };
 
-    std::cout << "[cublas        gemm] " << "n: " << n << ", k: " << k
-              << ", "
-              << "latency: " << time0 << " ms, "
-              << (long)n / nb * 2 * nb * nb * k / time0 / 1e9
-              << " TFLOPS" << std::endl;
+    const double flops = 2.0 * static_cast<double>(batch_count) * nb * nb * k;
 
-    for (int i{0}; i < NUM_WARMUP; ++i) {
-        cublasDgemmStridedBatched(
-            cublasH, CUBLAS_OP_N, CUBLAS_OP_T, nb, nb, k, &one, d_A,
-            lda, nb, d_A, lda, nb, &zero, d_C, ldc,
-            nb + nb * ldc, n / nb);
+    const bench::Stats loop_stats =
+        bench::run_benchmark(ctx.stream, cfg, flusher, loop_op, pre_iter);
+    if (!bench::check_finite_sample(d_C, c_elems, ctx.stream)) {
+        std::cerr << "Warning: non-finite values detected in loop dgemm output C!" << std::endl;
     }
 
-    for (int i{0}; i < NUM_REPEAT; ++i) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaEventRecord(start, stream));
-
-        cublasDgemmStridedBatched(
-            cublasH, CUBLAS_OP_N, CUBLAS_OP_T, nb, nb, k, &one, d_A,
-            lda, nb, d_A, lda, nb, &zero, d_C, ldc,
-            nb + nb * ldc, n / nb);
-
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaEventRecord(stop, stream));
-        CUDA_CHECK(cudaEventSynchronize(stop));
-        CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaEventElapsedTime(&temp_time, start, stop));
-        time1 += temp_time;
+    const bench::Stats batched_stats =
+        bench::run_benchmark(ctx.stream, cfg, flusher, strided_op, pre_iter);
+    if (!bench::check_finite_sample(d_C, c_elems, ctx.stream)) {
+        std::cerr << "Warning: non-finite values detected in strided batched dgemm output C!"
+                  << std::endl;
     }
-    time1 /= NUM_REPEAT;
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    auto print_result = [&](const char *label, const bench::Stats &s) {
+        std::cout << label << " n: " << n << ", k: " << k << ", nb: " << nb
+                  << ", batches: " << batch_count << ", beta: " << std::defaultfloat << beta
+                  << ", math: " << bench::math_mode_str(cfg.math_mode)
+                  << ", l2_flush: " << (flusher.active() ? "on" : "off")
+                  << ", " << bench::format_latency_stats(s)
+                  << ", Effective TFLOPS: " << std::fixed << std::setprecision(2)
+                  << flops / s.median_ms / 1e9 << " TFLOPS" << std::defaultfloat << std::endl;
+    };
 
-    std::cout << "[cublas bached gemm] " << "n: " << n << ", k: " << k
-              << ", "
-              << "latency: " << time1 << " ms, "
-              << (long)n / nb * 2 * nb * nb * k / time1 / 1e9
-              << " TFLOPS" << std::endl;
+    print_result("[cublas loop dgemm]           ", loop_stats);
+    print_result("[cublas strided_batched dgemm]", batched_stats);
 
-
-    /* free resources */
     CUDA_CHECK(cudaFree(d_A));
     CUDA_CHECK(cudaFree(d_C));
-
-    CUBLAS_CHECK(cublasDestroy(cublasH));
-
-    CUDA_CHECK(cudaStreamDestroy(stream));
-
-    CUDA_CHECK(cudaDeviceReset());
+    if (d_C_init != nullptr) {
+        CUDA_CHECK(cudaFree(d_C_init));
+    }
 
     return EXIT_SUCCESS;
 }
